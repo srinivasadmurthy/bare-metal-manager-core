@@ -87,6 +87,7 @@ fn host_bmc_report() -> EndpointExplorationReport {
             model: Some("PowerEdge R760".to_string()),
             part_number: None,
             serial_number: None,
+            assemblies: Vec::new(),
             network_adapters: vec![],
             compute_tray_index: None,
             physical_slot_number: None,
@@ -161,8 +162,7 @@ async fn fetch(
     env: &common::api_fixtures::TestEnv,
     ip: IpAddr,
 ) -> model::site_explorer::ExploredEndpoint {
-    let mut txn = env.pool.txn_begin().await.unwrap();
-    db::explored_endpoints::find_all_by_ip(ip, &mut txn)
+    db::explored_endpoints::find_all_by_ip(ip, &env.pool)
         .await
         .unwrap()
         .into_iter()

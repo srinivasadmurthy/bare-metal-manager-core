@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::borrow::Cow;
+
 use carbide_instrument::Instrumentation;
 use carbide_network::ip::IdentifyAddressFamily;
 use mac_address::MacAddress;
@@ -27,6 +29,31 @@ use crate::CarbideError;
 use crate::handlers::static_address_metrics::{
     PreallocationSuccess, StaticAddressPreallocationCompleted,
 };
+
+/// The fixed-address declarations that reconciliation applies to physical
+/// interfaces: the effective Host BMC, then every other interface with its
+/// own MAC. A DPU loopback is reserved from its resource pool instead.
+/// Create-time validation checks the same declarations, so create rejects
+/// what update would reject.
+pub(super) fn fixed_address_declarations(
+    machine: &ExpectedMachine,
+) -> impl Iterator<Item = Cow<'_, ExpectedInterface>> {
+    std::iter::once(Cow::Owned(machine.effective_host_bmc()))
+        .chain(
+            machine
+                .data
+                .interfaces
+                .iter()
+                .filter(|interface| {
+                    !interface.role.is_dpu_loopback()
+                        && interface
+                            .mac_address
+                            .is_some_and(|mac| mac != machine.bmc_mac_address)
+                })
+                .map(Cow::Borrowed),
+        )
+        .filter(|interface| interface.fixed_ip.is_some())
+}
 
 /// Reconciles fixed addresses using the caller's retention policy and metric destination.
 ///
@@ -74,20 +101,11 @@ impl<'a> InterfacePreallocator<'a> {
         machine: &ExpectedMachine,
     ) -> Result<Vec<PreallocationSuccess>, CarbideError> {
         let mut preallocations = Vec::new();
-        let host_bmc = machine.effective_host_bmc();
-        if host_bmc.fixed_ip.is_some() {
-            preallocations.push(self.update_expected_interface(&mut *txn, &host_bmc).await?);
-        }
-
-        for interface in machine.data.interfaces.iter().filter(|interface| {
-            !interface.role.is_dpu_loopback()
-                && interface
-                    .mac_address
-                    .is_some_and(|mac| mac != machine.bmc_mac_address)
-        }) {
-            if interface.fixed_ip.is_some() {
-                preallocations.push(self.update_expected_interface(&mut *txn, interface).await?);
-            }
+        for interface in fixed_address_declarations(machine) {
+            preallocations.push(
+                self.update_expected_interface(&mut *txn, &interface)
+                    .await?,
+            );
         }
 
         Ok(preallocations)
@@ -195,7 +213,7 @@ impl<'a> InterfacePreallocator<'a> {
         let resolved_segment = if settings.is_some_and(|settings| settings.require_managed_prefix) {
             Some(
                 db::network_segment::for_managed_static_address(
-                    txn,
+                    &mut *txn,
                     ip_address,
                     segment_type_guard,
                 )
@@ -214,8 +232,10 @@ impl<'a> InterfacePreallocator<'a> {
                 let family = ip_address.address_family();
                 // Do not refill a family whose stateful address was removed.
                 if settings.is_some()
-                    && !db::machine_interface::can_apply_expected_allocation(txn, iface.id, family)
-                        .await?
+                    && !db::machine_interface::can_apply_expected_allocation(
+                        &mut *txn, iface.id, family,
+                    )
+                    .await?
                 {
                     return Ok(PreallocationSuccess::Skipped);
                 }
@@ -227,7 +247,7 @@ impl<'a> InterfacePreallocator<'a> {
                 if settings.is_some()
                     && (!iface.addresses.is_empty()
                         || !db::machine_interface::can_apply_expected_allocation(
-                            txn, iface.id, family,
+                            &mut *txn, iface.id, family,
                         )
                         .await?)
                 {
@@ -669,10 +689,8 @@ mod tests {
         released?;
         assert_eq!(updated?, PreallocationSuccess::Skipped);
 
-        let mut connection = pool.acquire().await?;
         let addresses =
-            db::machine_interface_address::find_for_interface(&mut connection, interface_id)
-                .await?;
+            db::machine_interface_address::find_for_interface(&pool, interface_id).await?;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].address, inferred_address);
         assert_eq!(addresses[0].allocation_type, AllocationType::Slaac);

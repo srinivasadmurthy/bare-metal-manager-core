@@ -17,14 +17,18 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bmc_platform::{PowerState, ResetType};
+use bmc_platform::{
+    LockdownDesiredState, LockdownScope, OperationStatus, PlatformError, PowerState, ResetType,
+};
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
-use carbide_secrets::credentials::{BmcCredentialType, CredentialKey, CredentialWriter};
+use carbide_secrets::credentials::{
+    BmcCredentialType, CredentialKey, CredentialWriter, Credentials,
+};
 use carbide_uuid::machine::{DpuMachineId, MachineId, MachineIdSubtypeTrait};
 use db::TransactionVending as _;
+use itertools::Itertools;
 use libredfish::model::task::TaskState;
 use libredfish::model::update_service::TransferProtocolType;
-use libredfish::{EnabledDisabled, JobState, RedfishError};
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::dpa_interface::{DpaInterfaceControllerState, DpaInterfaceType, DpaLockMode};
 use model::machine::{
@@ -41,7 +45,7 @@ use state_controller::state_handler::{
 use crate::context::MachineStateHandlerContextObjects;
 use crate::dpf::{DpfOperations, dpf_dpudevices_and_dpunode_crs_noexist};
 use crate::redfish::{
-    did_dpu_finish_booting, host_power_control, power_state, power_state_name,
+    did_dpu_finish_booting, host_power_control, poll_idrac_job, power_state, power_state_name,
     reset_bmc_to_factory_defaults,
 };
 
@@ -109,11 +113,7 @@ pub(super) async fn handle_suppressing_site_explorer(
     } else {
         StateHandlerOutcome::wait(format!(
             "waiting for Site Explorer suppression acknowledgement: {}",
-            pending_macs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            pending_macs.iter().join(", ")
         ))
     };
 
@@ -128,18 +128,14 @@ pub(super) async fn handle_deconfiguring_host(
     let machine = &state.host_snapshot;
     match deconfiguring_state {
         DeconfiguringHostState::DisableLockdown => {
-            let redfish_client = ctx
-                .services
-                .create_redfish_client_from_machine(machine)
-                .await?;
-            match redfish_client.lockdown_bmc(EnabledDisabled::Disabled).await {
-                Ok(()) | Err(RedfishError::NotSupported(_)) => {}
-                Err(error) => {
-                    return Err(StateHandlerError::GenericError(eyre::eyre!(
+            let bmc = ctx.services.connect_bmc(&state.host_snapshot).await?;
+            bmc.set_lockdown(LockdownScope::Bmc, LockdownDesiredState::Disabled)
+                .await
+                .map_err(|error| {
+                    StateHandlerError::GenericError(eyre::eyre!(
                         "failed to disable host BMC lockdown: {error}"
-                    )));
-                }
-            }
+                    ))
+                })?;
 
             let next = if machine.bmc_vendor().is_supermicro() {
                 DeconfiguringHostState::RebootAfterLockdown
@@ -178,8 +174,6 @@ pub(super) async fn handle_deconfiguring_host(
                 ));
             }
 
-            let bmc_access_info = ctx.services.bmc_access_info_for_machine(machine).await?;
-
             let bmc_mac =
                 machine
                     .status
@@ -189,9 +183,8 @@ pub(super) async fn handle_deconfiguring_host(
                         object_id: machine.id.to_string(),
                         missing: "bmc_mac",
                     })?;
-            let mut conn = ctx.services.db_pool.acquire().await?;
             let status = db::credential_rotation::device_rotation_status(
-                &mut conn,
+                &ctx.services.db_pool,
                 db::credential_rotation::CredentialRotationType::HostUefi,
                 bmc_mac,
             )
@@ -211,13 +204,14 @@ pub(super) async fn handle_deconfiguring_host(
                     "invalid host UEFI credential version {version}: {error}"
                 ))
             })?;
-            drop(conn);
 
             let key = CredentialKey::host_uefi_site_default(version);
-            let credentials = ctx
+            let Credentials::UsernamePassword {
+                password: current_password,
+                ..
+            } = ctx
                 .services
-                .bmc_credential_ops
-                .credential_reader()
+                .credential_manager
                 .get_credentials(&key)
                 .await
                 .map_err(|error| {
@@ -231,20 +225,18 @@ pub(super) async fn handle_deconfiguring_host(
                     ))
                 })?;
 
-            let job_id = ctx
-                .services
-                .bmc_credential_ops
-                .clear_host_uefi_password(&bmc_access_info, credentials)
+            let bmc = ctx.services.connect_bmc(machine).await?;
+            let outcome = bmc
+                .bios()
+                .map_err(|error| platform_error("bios", error.into()))?
+                .clear_uefi_password(&current_password)
                 .await
-                .map_err(|error| match error {
-                    // Client creation failed (credential store, TCP, or the
-                    // vendor probe): propagate as-is so the framework
-                    // retries normally.
-                    carbide_redfish::libredfish::CredentialOpError::ClientCreation(e) => e.into(),
-                    error => StateHandlerError::GenericError(eyre::eyre!(
+                .map_err(|error| {
+                    StateHandlerError::GenericError(eyre::eyre!(
                         "failed to clear host UEFI password: {error}"
-                    )),
+                    ))
                 })?;
+            let job_id = crate::platform_config::vendor_job_id(&outcome).map(|id| id.to_string());
 
             let next = match job_id {
                 Some(job_id) => DeconfiguringHostState::WaitForUefiPasswordJobScheduled { job_id },
@@ -263,29 +255,20 @@ pub(super) async fn handle_deconfiguring_host(
             ))
         }
         DeconfiguringHostState::WaitForUefiPasswordJobScheduled { job_id } => {
-            let redfish_client = ctx
-                .services
-                .create_redfish_client_from_machine(machine)
-                .await?;
-            let job_state = redfish_client
-                .get_job_state(job_id)
-                .await
-                .map_err(|error| {
-                    StateHandlerError::GenericError(eyre::eyre!(
-                        "failed to read UEFI password job {job_id}: {error}"
-                    ))
-                })?;
-            let next = match job_state {
-                JobState::Scheduled => DeconfiguringHostState::RebootAfterUefiPassword {
+            let status = poll_idrac_job(ctx.services, machine, job_id).await?;
+            let next = match status {
+                OperationStatus::AwaitingReset => DeconfiguringHostState::RebootAfterUefiPassword {
                     job_id: job_id.clone(),
                 },
                 // Some platforms skip Scheduled.
-                JobState::Completed => DeconfiguringHostState::WaitForUefiPasswordJobCompletion {
-                    job_id: job_id.clone(),
-                },
+                OperationStatus::Completed => {
+                    DeconfiguringHostState::WaitForUefiPasswordJobCompletion {
+                        job_id: job_id.clone(),
+                    }
+                }
                 _ => {
                     return Ok(StateHandlerOutcome::wait(format!(
-                        "waiting for UEFI password job {job_id} to be scheduled or completed; current state: {job_state:?}"
+                        "waiting for UEFI password job {job_id} to be scheduled or completed; current state: {status:?}"
                     )));
                 }
             };
@@ -318,21 +301,10 @@ pub(super) async fn handle_deconfiguring_host(
             ))
         }
         DeconfiguringHostState::WaitForUefiPasswordJobCompletion { job_id } => {
-            let redfish_client = ctx
-                .services
-                .create_redfish_client_from_machine(machine)
-                .await?;
-            let job_state = redfish_client
-                .get_job_state(job_id)
-                .await
-                .map_err(|error| {
-                    StateHandlerError::GenericError(eyre::eyre!(
-                        "failed to read UEFI password job {job_id}: {error}"
-                    ))
-                })?;
-            if !matches!(job_state, JobState::Completed) {
+            let status = poll_idrac_job(ctx.services, machine, job_id).await?;
+            if !matches!(status, OperationStatus::Completed) {
                 return Ok(StateHandlerOutcome::wait(format!(
-                    "waiting for UEFI password job {job_id} to complete; current state: {job_state:?}"
+                    "waiting for UEFI password job {job_id} to complete; current state: {status:?}"
                 )));
             }
             let mut txn = ctx
@@ -445,11 +417,9 @@ pub(super) async fn handle_deconfiguring_host(
             )
         }
         DeconfiguringHostState::ResetUefiSettings => {
-            let redfish_client = ctx
-                .services
-                .create_redfish_client_from_machine(machine)
-                .await?;
-            redfish_client.reset_bios().await.map_err(|error| {
+            let bmc = ctx.services.connect_bmc(machine).await?;
+            let reset = async { bmc.bios()?.reset().await };
+            reset.await.map_err(|error: PlatformError| {
                 StateHandlerError::GenericError(eyre::eyre!(
                     "failed to reset host UEFI settings: {error}"
                 ))
@@ -542,6 +512,15 @@ pub(super) async fn handle_deconfiguring_dpus(
                     "waiting for managed host DPF resources to be deleted".to_string(),
                 ));
             }
+            if !dpf_sdk
+                .delete_host_bmc_credential_secrets(&host_dpf_id, &dpu_dpf_ids)
+                .await
+                .map_err(|error| StateHandlerError::GenericError(error.into()))?
+            {
+                return Ok(StateHandlerOutcome::wait(
+                    "waiting for managed host BMC credential Secrets to be deleted".to_string(),
+                ));
+            }
             let next_states = dpu_states
                 .keys()
                 .map(|&id| (id, DeconfiguringDpuState::InstallingBfb))
@@ -611,8 +590,8 @@ pub(super) async fn handle_deconfiguring_dpus(
             }
         }
         DeconfiguringDpuState::WaitingForBootAfterBfbInstall => {
-            let redfish_client = ctx.services.create_redfish_client_from_machine(dpu).await?;
-            let (finished_booting, boot_progress) = did_dpu_finish_booting(redfish_client.as_ref())
+            let bmc = ctx.services.connect_bmc(dpu).await?;
+            let (finished_booting, boot_progress) = did_dpu_finish_booting(&bmc)
                 .await
                 .map_err(|error| {
                     StateHandlerError::GenericError(eyre::eyre!(
@@ -680,8 +659,8 @@ async fn oob_interface_mac_addresses(
     machine_id: MachineId,
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
 ) -> Result<Vec<mac_address::MacAddress>, StateHandlerError> {
-    let mut conn = ctx.services.db_pool.acquire().await?;
-    let interfaces = db::machine_interface::find_by_machine_ids(&mut conn, &[machine_id]).await?;
+    let interfaces =
+        db::machine_interface::find_by_machine_ids(&ctx.services.db_pool, &[machine_id]).await?;
     Ok(interfaces
         .into_values()
         .flatten()
@@ -833,11 +812,7 @@ pub(super) async fn handle_waiting_for_oob_dhcp_acknowledgement(
     if !pending_macs.is_empty() {
         return Ok(StateHandlerOutcome::wait(format!(
             "waiting for OOB DHCP suppression acknowledgement: {}",
-            pending_macs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            pending_macs.iter().join(", ")
         )));
     }
 
@@ -958,11 +933,7 @@ pub(super) async fn handle_waiting_for_bmc_dhcp_acknowledgement(
     if !pending_macs.is_empty() {
         return Ok(StateHandlerOutcome::wait(format!(
             "waiting for BMC DHCP suppression acknowledgement after factory reset: {}",
-            pending_macs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            pending_macs.iter().join(", ")
         )));
     }
 

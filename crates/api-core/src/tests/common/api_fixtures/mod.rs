@@ -61,7 +61,7 @@ use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_resource_pool::{PoolDefinitionSource, ResourcePoolRegistry};
 use carbide_secrets::credentials::{
     CompositeCredentialManager, CredentialKey, CredentialManager, CredentialReader, CredentialType,
-    Credentials,
+    CredentialWriter as _, Credentials,
 };
 use carbide_secrets::test_support::credentials::TestCredentialManager;
 use carbide_secrets::{ChainedCredentialReader, CredentialSnapshot, UsernamePassword};
@@ -373,7 +373,6 @@ impl TestEnv {
             db_reader: self.pool.clone().into(),
             redfish_client_pool: self.redfish_sim.clone(),
             bmc_connector: BmcConnector::Libredfish(self.redfish_sim.clone()),
-            bmc_credential_ops: self.redfish_sim.clone(),
             ipmi_tool: self.ipmi_tool.clone(),
             site_config: self.config.machine_state_handler_site_config().into(),
             component_manager: self.test_component_manager.clone(),
@@ -387,6 +386,8 @@ impl TestEnv {
             dpu_uefi_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::DpuUefi,
             ),
+            dpf_per_dpu_bmc_credentials: false,
+            dpf_rotation_locks: Some(self.api.work_lock_manager_handle.clone()),
             dpu_bmc_service_rotation_gate:
                 carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::DpuBmcService,
@@ -597,9 +598,8 @@ impl TestEnv {
                 .boxed()
                 .await;
 
-            let mut txn: db::Transaction<'static> = self.pool.txn_begin().await.unwrap();
             let machine = db::machine::find_one(
-                txn.as_mut(),
+                &self.pool,
                 host_machine_id,
                 model::machine::machine_search_config::MachineSearchConfig::default(),
             )
@@ -611,9 +611,8 @@ impl TestEnv {
                 return machine.state.value;
             }
         }
-        let mut txn = self.pool.txn_begin().await.unwrap();
         let machine = db::machine::find_one(
-            txn.as_mut(),
+            &self.pool,
             host_machine_id,
             model::machine::machine_search_config::MachineSearchConfig::default(),
         )
@@ -1363,11 +1362,9 @@ async fn create_test_env_with_overrides_inner(
 
     // Seed the site-wide host and DPU UEFI site-default credentials (version 0).
     // These are written during site setup in production; tests don't run that.
-    // UEFI setup resolves and reads the site-wide credential in the controller
-    // (`read_site_uefi_credentials`) through `redfish_client_pool`'s reader --
-    // which in tests is the `RedfishSim`'s own store -- before calling the
-    // (mocked) `uefi_setup`, so a missing credential surfaces as a hard error.
-    // Seed centrally so every machine-driving test has them regardless of fixture.
+    // UEFI setup reads the site-wide credential through the credential manager,
+    // so a missing credential surfaces as a hard error. Seed centrally so every
+    // machine-driving test has them regardless of fixture.
     for key in [
         CredentialKey::HostUefi {
             credential_type: CredentialType::SiteDefault,
@@ -1376,15 +1373,16 @@ async fn create_test_env_with_overrides_inner(
             credential_type: CredentialType::SiteDefault,
         },
     ] {
-        redfish_sim
-            .seed_credential(
+        credential_manager
+            .set_credentials(
                 &key,
                 &Credentials::UsernamePassword {
                     username: "".to_string(),
                     password: "notforprod".to_string(),
                 },
             )
-            .await;
+            .await
+            .expect("seed site UEFI credential");
     }
 
     let nvlink_for_nmxc_sim = overrides
@@ -1482,10 +1480,12 @@ async fn create_test_env_with_overrides_inner(
     .unwrap();
     txn.commit().await.unwrap();
 
-    let common_pools =
-        db::resource_pool::create_common_pools(db_pool.clone(), ["default".to_string()].into())
-            .await
-            .expect("Creating pools should work");
+    let common_pools = db::resource_pool::create_common_pools(
+        &mut PgPoolReader::from(db_pool.clone()),
+        ["default".to_string()].into(),
+    )
+    .await
+    .expect("Creating pools should work");
 
     let ib_fabric_manager = ib_fabric_test_manager(&config, composite_manager.clone());
 
@@ -1639,6 +1639,17 @@ async fn create_test_env_with_overrides_inner(
                         .machine_validation_config
                         .allowed_plugin_types
                         .clone(),
+                    allowed_container_plugin_adapters: config
+                        .machine_validation_config
+                        .allowed_container_plugin_adapters
+                        .clone(),
+                    allow_plugin_host_network: config
+                        .machine_validation_config
+                        .allow_plugin_host_network,
+                    allow_plugin_host_pid: config.machine_validation_config.allow_plugin_host_pid,
+                    allow_plugin_host_sockets: config
+                        .machine_validation_config
+                        .allow_plugin_host_sockets,
                     allow_privileged_plugins: config
                         .machine_validation_config
                         .allow_privileged_plugins,
@@ -1682,7 +1693,11 @@ async fn create_test_env_with_overrides_inner(
     );
 
     let machine_controller_builder = StateController::<MachineStateControllerIO>::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter(
             overrides
                 .machine_metric_prefix
@@ -1706,7 +1721,6 @@ async fn create_test_env_with_overrides_inner(
                 db_reader: db_pool.clone().into(),
                 redfish_client_pool: redfish_sim.clone(),
                 bmc_connector: BmcConnector::Libredfish(redfish_sim.clone()),
-                bmc_credential_ops: redfish_sim.clone(),
                 ipmi_tool: ipmi_tool.clone(),
                 site_config: config.machine_state_handler_site_config().into(),
                 component_manager: test_component_manager.clone(),
@@ -1720,6 +1734,8 @@ async fn create_test_env_with_overrides_inner(
                 dpu_uefi_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::DpuUefi,
                 ),
+                dpf_per_dpu_bmc_credentials: false,
+                dpf_rotation_locks: Some(api.work_lock_manager_handle.clone()),
                 dpu_bmc_service_rotation_gate:
                     carbide_credential_rotation::RotationGate::new_for_family(
                         db::credential_rotation::CredentialRotationType::DpuBmcService,
@@ -1744,7 +1760,11 @@ async fn create_test_env_with_overrides_inner(
         .expect("Unable to build state controller");
 
     let spdm_controller = StateController::<SpdmStateControllerIO>::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("spdm", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
@@ -1769,7 +1789,11 @@ async fn create_test_env_with_overrides_inner(
         .io(Arc::new(IBPartitionStateControllerIO::new(
             api.instrumentation.clone(),
         )))
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_machines", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
@@ -1778,6 +1802,7 @@ async fn create_test_env_with_overrides_inner(
                 db_pool: db_pool.clone(),
                 ib_fabric_manager: api.ib_fabric_manager.clone(),
                 ib_pools: common_pools.infiniband.clone(),
+                resource_pool_registry: Arc::new(api.resource_pool_registry.clone()),
             }
             .into(),
         )
@@ -1796,7 +1821,11 @@ async fn create_test_env_with_overrides_inner(
     };
 
     let mut network_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_machines", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
@@ -1818,7 +1847,11 @@ async fn create_test_env_with_overrides_inner(
     };
 
     let vpc_prefix_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_vpc_prefixes", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
@@ -1832,7 +1865,11 @@ async fn create_test_env_with_overrides_inner(
         .expect("Unable to build VpcPrefixStateController");
 
     let extension_service_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_extension_services", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
@@ -1854,7 +1891,11 @@ async fn create_test_env_with_overrides_inner(
         .expect("Unable to build ExtensionServiceStateController");
 
     let rack_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_racks", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
@@ -1907,6 +1948,7 @@ async fn create_test_env_with_overrides_inner(
             ),
             switch_and_power_shelf_pass_interval:
                 SiteExplorerConfig::default_switch_and_power_shelf_pass_interval(),
+            machine_creation_timeout: SiteExplorerConfig::default_machine_creation_timeout(),
             override_target_ip: None,
             override_target_port: None,
             bmc_proxy: Arc::new(Default::default()),
@@ -1918,6 +1960,8 @@ async fn create_test_env_with_overrides_inner(
             create_switches: Arc::new(true.into()),
             switches_created_per_run: 1,
             rotate_switch_nvos_credentials: Arc::new(false.into()),
+            host_bluefield_rules: Default::default(),
+            host_serial_rules: Default::default(),
             dpu_policy: None,
             deprecated_force_dpu_nic_mode: None,
             deprecated_explore_mode: None,
@@ -3014,7 +3058,7 @@ pub(in crate::tests) async fn update_time_params(
     let query = "UPDATE machines SET last_reboot_requested=$1, controller_state_version=$3, last_reboot_time=$4, last_discovery_time=$5 WHERE id=$2 RETURNING *";
     sqlx::query(query)
         .bind(sqlx::types::Json(&data))
-        .bind(machine.id.to_string())
+        .bind(machine.id)
         .bind(version)
         .bind(last_reboot_time)
         .bind(last_discovery_time)

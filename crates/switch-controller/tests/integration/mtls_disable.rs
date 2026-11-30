@@ -144,9 +144,7 @@ async fn run_iteration(env: &ControllerEnv, mock: &Arc<MockNvSwitchManager>) {
             credential_manager: env.test_credential_manager.clone(),
             switch_mtls_services: default_switch_mtls_services(),
             per_object_metrics_registry: env.per_object_metrics_registry.clone(),
-            redfish_client_pool: env.redfish_sim.clone(),
             bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-            bmc_credential_ops: env.redfish_sim.clone(),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
@@ -160,9 +158,7 @@ async fn controller_state(
     env: &ControllerEnv,
     switch_id: &SwitchId,
 ) -> TestResult<SwitchControllerState> {
-    let mut conn = env.pool.acquire().await?;
-
-    Ok(db_switch::find_by_id(&mut conn, switch_id)
+    Ok(db_switch::find_by_id(&env.pool, switch_id)
         .await?
         .expect("switch should exist")
         .controller_state

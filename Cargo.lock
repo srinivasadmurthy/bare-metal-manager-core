@@ -797,12 +797,17 @@ dependencies = [
  "bmc-platform",
  "bmc-runtime",
  "carbide-api-model",
+ "carbide-instrument",
  "carbide-redfish",
+ "carbide-secrets",
  "carbide-test-support",
  "carbide-utils",
  "http",
  "libredfish",
+ "mac_address",
  "nv-redfish",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -815,6 +820,7 @@ dependencies = [
  "bmc-explorer",
  "bmc-platform",
  "bmc-runtime",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-redfish",
@@ -866,6 +872,7 @@ dependencies = [
  "bmc-platform",
  "bmc-vendor",
  "carbide-api-model",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-network",
  "carbide-test-support",
@@ -1276,13 +1283,13 @@ dependencies = [
  "bmc-backend",
  "bmc-drivers",
  "bmc-explorer",
+ "bmc-mock",
  "bmc-platform",
  "bmc-runtime",
  "bmc-vendor",
  "byteorder",
  "carbide-api-db",
  "carbide-api-model",
- "carbide-api-test-helper",
  "carbide-authn",
  "carbide-credential-rotation",
  "carbide-dpa",
@@ -1303,12 +1310,14 @@ dependencies = [
  "carbide-libmlx",
  "carbide-libmlx-model",
  "carbide-machine-controller",
+ "carbide-machine-validation-adapters",
  "carbide-macros",
  "carbide-measured-boot",
  "carbide-metrics-utils",
  "carbide-mqtt-common",
  "carbide-network",
  "carbide-network-segment-controller",
+ "carbide-nvlink-domain-controller",
  "carbide-nvlink-manager",
  "carbide-power-shelf-controller",
  "carbide-preingestion-manager",
@@ -1317,6 +1326,7 @@ dependencies = [
  "carbide-redfish",
  "carbide-resource-pool",
  "carbide-resource-pool-api",
+ "carbide-rms-mock",
  "carbide-rpc",
  "carbide-rpc-utils",
  "carbide-secrets",
@@ -1576,10 +1586,12 @@ dependencies = [
 name = "carbide-api-model"
 version = "0.0.0"
 dependencies = [
+ "arrayvec",
  "async-trait",
  "base64",
  "bmc-vendor",
  "carbide-health-report",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-ipxe-renderer",
  "carbide-libmlx-model",
@@ -1775,6 +1787,7 @@ dependencies = [
  "bytes",
  "carbide-authn",
  "carbide-instrument",
+ "carbide-metrics-utils",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
@@ -1862,10 +1875,18 @@ dependencies = [
 name = "carbide-credential-rotation"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
+ "axum",
+ "bmc-backend",
+ "bmc-drivers",
+ "bmc-mock",
+ "bmc-platform",
+ "bmc-runtime",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-instrument",
+ "carbide-ipmi",
  "carbide-macros",
  "carbide-redfish",
  "carbide-secrets",
@@ -1874,7 +1895,6 @@ dependencies = [
  "carbide-utils",
  "carbide-uuid",
  "chrono",
- "libredfish",
  "mac_address",
  "serde_json",
  "sqlx",
@@ -2123,6 +2143,7 @@ dependencies = [
  "tower-test",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -2493,6 +2514,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-hw-identification"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml 1.1.2+spec-1.1.0",
+]
+
+[[package]]
 name = "carbide-ib-fabric"
 version = "0.0.1"
 dependencies = [
@@ -2545,6 +2574,7 @@ dependencies = [
  "carbide-api-model",
  "carbide-ib-fabric",
  "carbide-instrument",
+ "carbide-resource-pool",
  "carbide-test-support",
  "carbide-uuid",
  "config-version",
@@ -2602,6 +2632,8 @@ dependencies = [
  "reqwest 0.13.4",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -2815,6 +2847,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bmc-backend",
+ "bmc-drivers",
  "bmc-mock",
  "bmc-platform",
  "bmc-runtime",
@@ -2829,6 +2862,7 @@ dependencies = [
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-libmlx-model",
+ "carbide-machine-validation-adapters",
  "carbide-measured-boot",
  "carbide-proto-compiler",
  "carbide-redfish",
@@ -2880,12 +2914,14 @@ name = "carbide-machine-validation"
 version = "0.0.0"
 dependencies = [
  "carbide-instrument",
+ "carbide-machine-validation-adapters",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
  "carbide-utils",
  "carbide-uuid",
  "chrono",
+ "config-version",
  "futures-util",
  "libc",
  "reqwest 0.13.4",
@@ -2899,6 +2935,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-machine-validation-adapters"
+version = "0.0.0"
+dependencies = [
+ "carbide-test-support",
+ "futures-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "carbide-macros"
 version = "0.0.0"
 dependencies = [
@@ -2906,7 +2955,6 @@ dependencies = [
  "carbide-uuid",
  "proc-macro2",
  "quote",
- "sqlx-macros-core",
  "syn 2.0.117",
 ]
 
@@ -3059,6 +3107,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-nvlink-domain-controller"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "carbide-api-db",
+ "carbide-api-model",
+ "carbide-instrument",
+ "carbide-macros",
+ "carbide-sqlx-testing",
+ "config-version",
+ "sqlx",
+ "state-controller",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "carbide-nvlink-manager"
 version = "0.0.1"
 dependencies = [
@@ -3182,6 +3248,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "tonic",
  "tracing",
  "version-compare 0.2.1",
 ]
@@ -3350,6 +3417,7 @@ dependencies = [
  "carbide-test-support",
  "carbide-utils",
  "chrono",
+ "futures-util",
  "http",
  "libredfish",
  "mac_address",
@@ -3431,6 +3499,7 @@ dependencies = [
 name = "carbide-rms-mock"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "axum",
  "carbide-test-support",
  "eyre",
@@ -3499,6 +3568,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "serial_test",
  "sha2 0.11.0",
  "sqlx",
  "tempfile",
@@ -3698,8 +3768,10 @@ dependencies = [
  "bmc-vendor",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-credential-rotation",
  "carbide-firmware",
  "carbide-health-report",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-metrics-utils",
@@ -3718,6 +3790,8 @@ dependencies = [
  "component-manager",
  "config-version",
  "duration-str",
+ "eyre",
+ "figment",
  "futures-util",
  "http",
  "itertools 0.14.0",
@@ -3804,10 +3878,14 @@ dependencies = [
  "bmc-backend",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-health-report",
  "carbide-instrument",
+ "carbide-macros",
  "carbide-redfish",
+ "carbide-sqlx-testing",
  "carbide-test-support",
  "carbide-utils",
+ "carbide-uuid",
  "chrono",
  "config-version",
  "itertools 0.14.0",
@@ -3817,6 +3895,7 @@ dependencies = [
  "sqlx",
  "state-controller",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4088,6 +4167,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sqlx",
  "tempfile",
  "thiserror 2.0.18",
@@ -7441,7 +7521,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.30#cb7ce6ca7f260d71bf5b891fce6f9e8e90e88f67"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.33#905cdc808c700c6b93ae9046e1061c558a2e182c"
 dependencies = [
  "chrono",
  "clap",
@@ -8090,6 +8170,7 @@ dependencies = [
  "carbide-instrument",
  "carbide-libmlx",
  "carbide-libmlx-model",
+ "carbide-machine-validation-adapters",
  "carbide-macros",
  "carbide-measured-boot",
  "carbide-network",
